@@ -1,0 +1,279 @@
+name: Verify the property getter and check the analysis fixture
+on:
+  push:
+    branches: [checks/property-hook-variants]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: 'b73bebfea1ac5da57aec4ca2f3f80910c2d76410'
+      - name: "Install PHP"
+        uses: "shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962" # 2.40.0
+        with:
+          coverage: "none"
+          php-version: "8.5"
+          extensions: ds,mbstring,posix
+          ini-file: production
+          ini-values: memory_limit=-1
+
+      - uses: "ramsey/composer-install@65e4f84970763564f46a70b8a54b90d033b3bdda" # 4.0.0
+
+      - name: Verify the base and current regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          git switch --detach 366c41152599a6c92dc853552f71e60b2bf13f98
+          php vendor/bin/tally run --filter='PHPStan\Benchmark\AnalysisBench::benchAnalyse@bug-4300.php'
+          git switch --detach b73bebfea1ac5da57aec4ca2f3f80910c2d76410
+          if php vendor/bin/tally run --filter='PHPStan\Benchmark\AnalysisBench::benchAnalyse@bug-4300.php' > "$RUNNER_TEMP/original.log" 2>&1; then
+            cat "$RUNNER_TEMP/original.log"
+          else
+            grep -F 'memory' "$RUNNER_TEMP/original.log"
+          fi
+      - name: Validate shared-predicate
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > src/Rules/Properties/UninitializedPropertyRule.php <<'SOURCE'
+          <?php declare(strict_types = 1);
+
+          namespace PHPStan\Rules\Properties;
+
+          use PhpParser\Node;
+          use PhpParser\NodeFinder;
+          use PHPStan\Analyser\Scope;
+          use PHPStan\DependencyInjection\AutowiredService;
+          use PHPStan\DependencyInjection\Conditional;
+          use PHPStan\Node\ClassPropertiesNode;
+          use PHPStan\Node\ClassPropertyNode;
+          use PHPStan\Reflection\ConstructorsHelper;
+          use PHPStan\Rules\Rule;
+          use PHPStan\Rules\RuleErrorBuilder;
+          use function count;
+          use function sprintf;
+
+          /**
+           * @implements Rule<ClassPropertiesNode>
+           */
+          #[Conditional(
+          @TAB@attribute: new AutowiredService(),
+          @TAB@if: '%checkUninitializedProperties%',
+          )]
+          final class UninitializedPropertyRule implements Rule
+          {
+
+          @TAB@public function __construct(
+          @TAB@@TAB@private ConstructorsHelper $constructorsHelper,
+          @TAB@)
+          @TAB@{
+          @TAB@}
+
+          @TAB@public function getNodeType(): string
+          @TAB@{
+          @TAB@@TAB@return ClassPropertiesNode::class;
+          @TAB@}
+
+          @TAB@public function processNode(Node $node, Scope $scope): array
+          @TAB@{
+          @TAB@@TAB@$classReflection = $node->getClassReflection();
+          @TAB@@TAB@[$properties, $prematureAccess] = $node->getUninitializedProperties($scope, $this->constructorsHelper->getConstructors($classReflection));
+
+          @TAB@@TAB@$errors = [];
+          @TAB@@TAB@foreach ($properties as $propertyName => $propertyNode) {
+          @TAB@@TAB@@TAB@if ($propertyNode->isReadOnly() || $propertyNode->isReadOnlyByPhpDoc() || $this->hasLazyInitializingGetter($propertyNode)) {
+          @TAB@@TAB@@TAB@@TAB@continue;
+          @TAB@@TAB@@TAB@}
+          @TAB@@TAB@@TAB@$errors[] = RuleErrorBuilder::message(sprintf(
+          @TAB@@TAB@@TAB@@TAB@'Class %s has an uninitialized property $%s. Give it default value or assign it in the constructor.',
+          @TAB@@TAB@@TAB@@TAB@$classReflection->getDisplayName(),
+          @TAB@@TAB@@TAB@@TAB@$propertyName,
+          @TAB@@TAB@@TAB@))
+          @TAB@@TAB@@TAB@@TAB@->line($propertyNode->getStartLine())
+          @TAB@@TAB@@TAB@@TAB@->identifier('property.uninitialized')
+          @TAB@@TAB@@TAB@@TAB@->build();
+          @TAB@@TAB@}
+
+          @TAB@@TAB@foreach ($prematureAccess as [$propertyName, $line, $propertyNode, $file, $fileDescription]) {
+          @TAB@@TAB@@TAB@if ($propertyNode->isReadOnly() || $propertyNode->isReadOnlyByPhpDoc()) {
+          @TAB@@TAB@@TAB@@TAB@continue;
+          @TAB@@TAB@@TAB@}
+          @TAB@@TAB@@TAB@$errors[] = RuleErrorBuilder::message(sprintf(
+          @TAB@@TAB@@TAB@@TAB@'Access to an uninitialized property %s::$%s.',
+          @TAB@@TAB@@TAB@@TAB@$classReflection->getDisplayName(),
+          @TAB@@TAB@@TAB@@TAB@$propertyName,
+          @TAB@@TAB@@TAB@))
+          @TAB@@TAB@@TAB@@TAB@->line($line)
+          @TAB@@TAB@@TAB@@TAB@->file($file, $fileDescription)
+          @TAB@@TAB@@TAB@@TAB@->identifier('property.uninitialized')
+          @TAB@@TAB@@TAB@@TAB@->build();
+          @TAB@@TAB@}
+
+          @TAB@@TAB@return $errors;
+          @TAB@}
+
+          @TAB@private function hasLazyInitializingGetter(ClassPropertyNode $propertyNode): bool
+          @TAB@{
+          @TAB@@TAB@foreach ($propertyNode->getHooks() as $hook) {
+          @TAB@@TAB@@TAB@if ($hook->name->toLowerString() !== 'get') {
+          @TAB@@TAB@@TAB@@TAB@continue;
+          @TAB@@TAB@@TAB@}
+
+          @TAB@@TAB@@TAB@$statements = $hook->getStmts();
+          @TAB@@TAB@@TAB@if ($statements === null || count($statements) !== 1 || !$statements[0] instanceof Node\Stmt\Return_) {
+          @TAB@@TAB@@TAB@@TAB@return false;
+          @TAB@@TAB@@TAB@}
+
+          @TAB@@TAB@@TAB@$assignment = $statements[0]->expr;
+          @TAB@@TAB@@TAB@if (!$assignment instanceof Node\Expr\AssignOp\Coalesce) {
+          @TAB@@TAB@@TAB@@TAB@return false;
+          @TAB@@TAB@@TAB@}
+
+          @TAB@@TAB@@TAB@$name = $propertyNode->getName();
+          @TAB@@TAB@@TAB@$isBackingProperty = static fn (Node $node): bool =>
+          @TAB@@TAB@@TAB@@TAB@$node instanceof Node\Expr\PropertyFetch
+          @TAB@@TAB@@TAB@@TAB@&& $node->var instanceof Node\Expr\Variable
+          @TAB@@TAB@@TAB@@TAB@&& $node->var->name === 'this'
+          @TAB@@TAB@@TAB@@TAB@&& $node->name instanceof Node\Identifier
+          @TAB@@TAB@@TAB@@TAB@&& $node->name->toString() === $name;
+
+          @TAB@@TAB@@TAB@return $isBackingProperty($assignment->var)
+          @TAB@@TAB@@TAB@@TAB@&& (new NodeFinder())->findFirst([$assignment->expr], $isBackingProperty) === null;
+          @TAB@@TAB@}
+
+          @TAB@@TAB@return false;
+          @TAB@}
+
+          }
+          SOURCE
+          sed -i 's/@TAB@/\t/g' src/Rules/Properties/UninitializedPropertyRule.php
+          php -l src/Rules/Properties/UninitializedPropertyRule.php
+          php vendor/bin/tally run --filter='PHPStan\Benchmark\AnalysisBench::benchAnalyse@bug-4300.php'
+      - name: Validate early-return
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > src/Rules/Properties/UninitializedPropertyRule.php <<'SOURCE'
+          <?php declare(strict_types = 1);
+
+          namespace PHPStan\Rules\Properties;
+
+          use PhpParser\Node;
+          use PhpParser\NodeFinder;
+          use PHPStan\Analyser\Scope;
+          use PHPStan\DependencyInjection\AutowiredService;
+          use PHPStan\DependencyInjection\Conditional;
+          use PHPStan\Node\ClassPropertiesNode;
+          use PHPStan\Node\ClassPropertyNode;
+          use PHPStan\Reflection\ConstructorsHelper;
+          use PHPStan\Rules\Rule;
+          use PHPStan\Rules\RuleErrorBuilder;
+          use function count;
+          use function sprintf;
+
+          /**
+           * @implements Rule<ClassPropertiesNode>
+           */
+          #[Conditional(
+          @TAB@attribute: new AutowiredService(),
+          @TAB@if: '%checkUninitializedProperties%',
+          )]
+          final class UninitializedPropertyRule implements Rule
+          {
+
+          @TAB@public function __construct(
+          @TAB@@TAB@private ConstructorsHelper $constructorsHelper,
+          @TAB@)
+          @TAB@{
+          @TAB@}
+
+          @TAB@public function getNodeType(): string
+          @TAB@{
+          @TAB@@TAB@return ClassPropertiesNode::class;
+          @TAB@}
+
+          @TAB@public function processNode(Node $node, Scope $scope): array
+          @TAB@{
+          @TAB@@TAB@$classReflection = $node->getClassReflection();
+          @TAB@@TAB@[$properties, $prematureAccess] = $node->getUninitializedProperties($scope, $this->constructorsHelper->getConstructors($classReflection));
+
+          @TAB@@TAB@$errors = [];
+          @TAB@@TAB@foreach ($properties as $propertyName => $propertyNode) {
+          @TAB@@TAB@@TAB@if ($propertyNode->isReadOnly() || $propertyNode->isReadOnlyByPhpDoc() || $this->hasLazyInitializingGetter($propertyNode)) {
+          @TAB@@TAB@@TAB@@TAB@continue;
+          @TAB@@TAB@@TAB@}
+          @TAB@@TAB@@TAB@$errors[] = RuleErrorBuilder::message(sprintf(
+          @TAB@@TAB@@TAB@@TAB@'Class %s has an uninitialized property $%s. Give it default value or assign it in the constructor.',
+          @TAB@@TAB@@TAB@@TAB@$classReflection->getDisplayName(),
+          @TAB@@TAB@@TAB@@TAB@$propertyName,
+          @TAB@@TAB@@TAB@))
+          @TAB@@TAB@@TAB@@TAB@->line($propertyNode->getStartLine())
+          @TAB@@TAB@@TAB@@TAB@->identifier('property.uninitialized')
+          @TAB@@TAB@@TAB@@TAB@->build();
+          @TAB@@TAB@}
+
+          @TAB@@TAB@foreach ($prematureAccess as [$propertyName, $line, $propertyNode, $file, $fileDescription]) {
+          @TAB@@TAB@@TAB@if ($propertyNode->isReadOnly() || $propertyNode->isReadOnlyByPhpDoc()) {
+          @TAB@@TAB@@TAB@@TAB@continue;
+          @TAB@@TAB@@TAB@}
+          @TAB@@TAB@@TAB@$errors[] = RuleErrorBuilder::message(sprintf(
+          @TAB@@TAB@@TAB@@TAB@'Access to an uninitialized property %s::$%s.',
+          @TAB@@TAB@@TAB@@TAB@$classReflection->getDisplayName(),
+          @TAB@@TAB@@TAB@@TAB@$propertyName,
+          @TAB@@TAB@@TAB@))
+          @TAB@@TAB@@TAB@@TAB@->line($line)
+          @TAB@@TAB@@TAB@@TAB@->file($file, $fileDescription)
+          @TAB@@TAB@@TAB@@TAB@->identifier('property.uninitialized')
+          @TAB@@TAB@@TAB@@TAB@->build();
+          @TAB@@TAB@}
+
+          @TAB@@TAB@return $errors;
+          @TAB@}
+
+          @TAB@private function hasLazyInitializingGetter(ClassPropertyNode $propertyNode): bool
+          @TAB@{
+          @TAB@@TAB@foreach ($propertyNode->getHooks() as $hook) {
+          @TAB@@TAB@@TAB@if ($hook->name->toLowerString() !== 'get') {
+          @TAB@@TAB@@TAB@@TAB@continue;
+          @TAB@@TAB@@TAB@}
+
+          @TAB@@TAB@@TAB@$statements = $hook->getStmts();
+          @TAB@@TAB@@TAB@if ($statements === null || count($statements) !== 1 || !$statements[0] instanceof Node\Stmt\Return_) {
+          @TAB@@TAB@@TAB@@TAB@return false;
+          @TAB@@TAB@@TAB@}
+
+          @TAB@@TAB@@TAB@$assignment = $statements[0]->expr;
+          @TAB@@TAB@@TAB@$name = $propertyNode->getName();
+          @TAB@@TAB@@TAB@return $assignment instanceof Node\Expr\AssignOp\Coalesce
+          @TAB@@TAB@@TAB@@TAB@&& self::isBackingPropertyFetch($assignment->var, $name)
+          @TAB@@TAB@@TAB@@TAB@&& (new NodeFinder())->findFirst(
+          @TAB@@TAB@@TAB@@TAB@@TAB@[$assignment->expr],
+          @TAB@@TAB@@TAB@@TAB@@TAB@static fn (Node $node): bool => self::isBackingPropertyFetch($node, $name),
+          @TAB@@TAB@@TAB@@TAB@) === null;
+          @TAB@@TAB@}
+
+          @TAB@@TAB@return false;
+          @TAB@}
+
+          @TAB@private static function isBackingPropertyFetch(Node $node, string $propertyName): bool
+          @TAB@{
+          @TAB@@TAB@return $node instanceof Node\Expr\PropertyFetch
+          @TAB@@TAB@@TAB@&& $node->var instanceof Node\Expr\Variable
+          @TAB@@TAB@@TAB@&& $node->var->name === 'this'
+          @TAB@@TAB@@TAB@&& $node->name instanceof Node\Identifier
+          @TAB@@TAB@@TAB@&& $node->name->toString() === $propertyName;
+          @TAB@}
+
+          }
+          SOURCE
+          sed -i 's/@TAB@/\t/g' src/Rules/Properties/UninitializedPropertyRule.php
+          php -l src/Rules/Properties/UninitializedPropertyRule.php
+          php vendor/bin/tally run --filter='PHPStan\Benchmark\AnalysisBench::benchAnalyse@bug-4300.php'
