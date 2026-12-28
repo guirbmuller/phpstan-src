@@ -1,0 +1,37 @@
+name: Compare the bug-4300 fixture on the base and property hook branch
+on:
+  push:
+    branches: [checks/property-hook-benchmark]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: 'b73bebfea1ac5da57aec4ca2f3f80910c2d76410'
+      - name: "Install PHP"
+        uses: "shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962" # 2.40.0
+        with:
+          coverage: "none"
+          php-version: "8.5"
+          extensions: ds,mbstring,posix
+          ini-file: production
+          ini-values: memory_limit=-1
+
+      - uses: "ramsey/composer-install@65e4f84970763564f46a70b8a54b90d033b3bdda" # 4.0.0
+
+      - name: Measure the same fixture on both commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --name-only 366c41152599a6c92dc853552f71e60b2bf13f98 b73bebfea1ac5da57aec4ca2f3f80910c2d76410
+          for revision in 366c41152599a6c92dc853552f71e60b2bf13f98 b73bebfea1ac5da57aec4ca2f3f80910c2d76410 b73bebfea1ac5da57aec4ca2f3f80910c2d76410 366c41152599a6c92dc853552f71e60b2bf13f98; do
+            git switch --detach "$revision"
+            git diff --exit-code
+            php vendor/bin/tally run --filter='PHPStan\Benchmark\AnalysisBench::benchAnalyse@bug-4300.php'
+          done
